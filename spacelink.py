@@ -424,6 +424,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     return subprocess.run(cmd, check=False).returncode
 
 
+def cmd_setup_asr(args: argparse.Namespace) -> int:
+    cmd = [resolve_python(), str(HOST_DIR / "configure_asr.py"), *args.extra]
+    return subprocess.run(cmd, check=False).returncode
+
+
 def cmd_test(_args: argparse.Namespace) -> int:
     cmd = [resolve_python(), "-m", "unittest", "discover", "-s", str(ROOT / "tests"), "-v"]
     return subprocess.run(cmd, cwd=str(ROOT), check=False).returncode
@@ -482,6 +487,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Start host/voice_daemon.py")
     p_run.add_argument("extra", nargs=argparse.REMAINDER, help="Flags passed through to host/voice_daemon.py")
     p_run.set_defaults(func=cmd_run)
+
+    p_asr = sub.add_parser("setup-asr", help="Configure optional Cloud ASR (OpenAI/Groq/SiliconFlow) with local fallback")
+    p_asr.add_argument("extra", nargs=argparse.REMAINDER, help="Flags passed through to host/configure_asr.py")
+    p_asr.set_defaults(func=cmd_setup_asr)
 
     p_t = sub.add_parser("test", help="Run automated unit & multi-user isolation tests")
     p_t.set_defaults(func=cmd_test)
