@@ -242,6 +242,7 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
             ar, aw = await asyncio.open_connection("127.0.0.1", self.router_port)
             aw.write(router.build_auth_frame(self.alice_token))
             await aw.drain()
+            self.assertEqual(await self._read_line(ar), "SLV:USER:alice")
             self.assertEqual(await self._read_line(ar), "SLV:TGT:MAC:1")
             self.assertEqual(await self._read_line(ar), "SLV:PING")
 
