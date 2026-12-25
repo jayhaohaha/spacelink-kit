@@ -56,13 +56,14 @@
 #define PKT_OTA_ACK          0x0C
 #define PKT_TARGET_NEXT      0x0D
 
-#define FW_VERSION_STR       "6.4"
+#define FW_VERSION_STR       "6.5"
 
 #define FLAG_AUTO_ENTER      0x01
 #define FLAG_REVIEW_MODE     0x02
 #define FLAG_TTS_ON          0x04
 #define FLAG_BIG_TTS_BUF     0x08
 #define FLAG_BG_AI           0x10
+#define FLAG_TTS_8K          0x20
 
 #define MODE_REVIEW          0
 #define MODE_DIRECT          1
@@ -83,10 +84,13 @@
 #define REPLY_STRIDE         (REPLY_W / 4)
 #define REPLY_BUF_SIZE       (REPLY_STRIDE * REPLY_H)
 
-// 32KB lock-free SPSC ring buffer for 16kHz G.711 u-law TTS playback (2.048 seconds jitter buffer!)
+// 32KB lock-free SPSC ring buffer for G.711 u-law TTS playback:
+// - 16 kHz mode: 2.048s jitter buffer, 320ms pre-buffer
+// -  8 kHz remote mode (SLV:A0:8000): 4.096s jitter buffer, 400ms pre-buffer, 85 kbps wire rate!
 #define TTS_RING_SIZE        32768
 #define TTS_RING_MASK        (TTS_RING_SIZE - 1)
-#define TTS_PREBUF_BYTES     5120  // 320 ms pre-buffer before starting speaker playback
+#define TTS_PREBUF_BYTES     5120  // 320 ms @ 16 kHz
+#define TTS_PREBUF_BYTES_8K  3200  // 400 ms @ 8 kHz
 
 typedef enum {
     VIEW_VOICE = 0,
@@ -206,6 +210,8 @@ static volatile uint32_t s_tts_tail = 0;
 static volatile bool s_tts_active = false;
 static volatile bool s_tts_primed = false;
 static volatile bool s_tts_eos = false;
+static volatile uint16_t s_tts_sr = SAMPLE_RATE_HZ;
+static int16_t s_tts_prev_sample = 0;
 
 static volatile uint32_t s_rec_head = 0;
 static volatile uint32_t s_rec_tail = 0;
@@ -311,7 +317,7 @@ static bool wifi_host_linked(int64_t t) {
 }
 
 static uint8_t current_flags(void) {
-    uint8_t f = FLAG_BIG_TTS_BUF;
+    uint8_t f = FLAG_BIG_TTS_BUF | FLAG_TTS_8K;
     if (s_send_mode == MODE_INSTANT) f |= FLAG_AUTO_ENTER;
     if (s_send_mode == MODE_REVIEW || s_send_mode == MODE_BG_AI) f |= FLAG_REVIEW_MODE;
     if (s_send_mode == MODE_BG_AI) f |= FLAG_BG_AI;
@@ -336,6 +342,8 @@ static void tts_reset(void) {
     s_tts_active = false;
     s_tts_primed = false;
     s_tts_eos = false;
+    s_tts_sr = SAMPLE_RATE_HZ;
+    s_tts_prev_sample = 0;
     s_tts_head = 0;
     s_tts_tail = 0;
 }
@@ -1080,9 +1088,11 @@ static void handle_host_line(const char *line, bool from_usb) {
     }
 
     // TTS streaming commands (ignore while recording or flushing recording ring buffer!)
-    if (strcmp(line, "SLV:A0") == 0) {
+    // Supports both legacy "SLV:A0" (16 kHz) and low-bandwidth "SLV:A0:8000" (8 kHz -> 85 kbps, 4.1s ring!)
+    if (strcmp(line, "SLV:A0") == 0 || strncmp(line, "SLV:A0:", 7) == 0) {
         if (!s_recording && !s_rec_tx_active) {
             tts_reset();
+            s_tts_sr = (strncmp(line, "SLV:A0:8000", 11) == 0) ? 8000 : SAMPLE_RATE_HZ;
             if (s_tts_on) {
                 wake_screen();
                 s_tts_active = true;
@@ -1612,7 +1622,7 @@ static void wifi_link_task(void *arg) {
             continue;
         }
 
-        char rx[512];
+        char rx[1024];
         int n = recv(s_tcp_sock, rx, sizeof(rx), 0);
         if (n > 0) {
             for (int i = 0; i < n; i++) {
@@ -1821,9 +1831,13 @@ static void audio_task(void *arg) {
 
         if (s_tts_active && s_tts_on && !s_rec_tx_active) {
             uint32_t avail = tts_ring_avail();
-            // Pre-buffer 320ms before starting speaker output so VPS/Wi-Fi jitter never causes stutters!
+            bool is_8k = (s_tts_sr == 8000);
+            uint32_t prebuf_bytes = is_8k ? TTS_PREBUF_BYTES_8K : TTS_PREBUF_BYTES;
+            uint32_t need_in = is_8k ? (CHUNK_SAMPLES / 2) : CHUNK_SAMPLES;
+
+            // Pre-buffer 320ms (16kHz) / 400ms (8kHz) before starting speaker output
             if (!s_tts_primed) {
-                if (avail >= TTS_PREBUF_BYTES || (s_tts_eos && avail > 0)) {
+                if (avail >= prebuf_bytes || (s_tts_eos && avail > 0)) {
                     s_tts_primed = true;
                 } else if (s_tts_eos && avail == 0) {
                     s_tts_active = false;
@@ -1834,16 +1848,30 @@ static void audio_task(void *arg) {
                 }
                 continue;
             }
-            if (avail >= CHUNK_SAMPLES || (s_tts_eos && avail > 0)) {
-                uint32_t n = avail < CHUNK_SAMPLES ? avail : CHUNK_SAMPLES;
-                for (uint32_t i = 0; i < n; i++) {
-                    uint8_t u = s_tts_ring[s_tts_tail & TTS_RING_MASK];
-                    s_tts_tail++;
-                    pcm[i] = ulaw_decode(u);
+            if (avail >= need_in || (s_tts_eos && avail > 0)) {
+                uint32_t n = avail < need_in ? avail : need_in;
+                uint32_t out_n = n;
+                if (is_8k) {
+                    // Linearly interpolate 8 kHz u-law -> 16 kHz PCM16 for warm, artifact-free speech
+                    for (uint32_t i = 0; i < n; i++) {
+                        uint8_t u = s_tts_ring[s_tts_tail & TTS_RING_MASK];
+                        s_tts_tail++;
+                        int16_t cur = ulaw_decode(u);
+                        pcm[i * 2]     = (int16_t)(((int32_t)s_tts_prev_sample + (int32_t)cur) >> 1);
+                        pcm[i * 2 + 1] = cur;
+                        s_tts_prev_sample = cur;
+                    }
+                    out_n = n * 2;
+                } else {
+                    for (uint32_t i = 0; i < n; i++) {
+                        uint8_t u = s_tts_ring[s_tts_tail & TTS_RING_MASK];
+                        s_tts_tail++;
+                        pcm[i] = ulaw_decode(u);
+                    }
                 }
                 if (xSemaphoreTake(s_audio_mtx, pdMS_TO_TICKS(50)) == pdTRUE) {
                     bsp_audio_set_volume(82);
-                    bsp_audio_write(pcm, n * sizeof(int16_t));
+                    bsp_audio_write(pcm, out_n * sizeof(int16_t));
                     xSemaphoreGive(s_audio_mtx);
                 }
                 continue;
@@ -2411,7 +2439,7 @@ void app_main(void) {
     xTaskCreate(audio_task, "voice_audio", 4096, NULL, 7, NULL);
     xTaskCreate(audio_tx_task, "voice_audio_tx", 3584, NULL, 6, NULL);
     xTaskCreate(usb_rx_task, "voice_usb_rx", 4096, NULL, 5, NULL);
-    xTaskCreate(wifi_link_task, "voice_wifi", 6144, NULL, 4, NULL);
+    xTaskCreate(wifi_link_task, "voice_wifi", 6656, NULL, 5, NULL);
 
     btn_msg_t msg;
     for (;;) {

@@ -57,6 +57,7 @@ FLAG_REVIEW_MODE = 0x02
 FLAG_TTS_ON = 0x04
 FLAG_BIG_TTS_BUF = 0x08
 FLAG_BG_AI = 0x10
+FLAG_TTS_8K = 0x20
 
 DEFAULT_TCP_PORT = 18765
 DEFAULT_UDP_PORT = 18766
@@ -124,6 +125,7 @@ class PageStore:
         self.tts = tts
         self.tts_enabled = True
         self.big_tts_buf = False
+        self.tts_8k_supported = False
         self.last_reply_md: str = ""
         self.last_reply_ts: float = 0.0
         self.reply_pages: list[list[str]] = []
@@ -142,6 +144,10 @@ class PageStore:
         self.card_turn_armed_until: float = 0.0
         self.card_turn_active: bool = False
         self.card_turn_got_reply: bool = False
+        # Latest-wins page flip coalescer so rapid button presses never snowball over congested TCP
+        self._page_cond = threading.Condition()
+        self._pending_page_req: tuple[bool, int, Callable[[str], None] | None, str | None] | None = None
+        self._page_worker: threading.Thread | None = None
 
     def on_ota_ack(self, status: int, offset: int) -> None:
         self.ota_ack_status = status
@@ -240,12 +246,24 @@ class PageStore:
             print(f"[WATCH][{kind}] Card-triggered reply ({len(text)} chars)", flush=True)
             self.update_reply(text)
 
-    def set_tts_enabled(self, enabled: bool, big_buf: bool | None = None) -> None:
+    def set_tts_enabled(
+        self,
+        enabled: bool,
+        big_buf: bool | None = None,
+        source_tag: str | None = None,
+        tts_8k: bool | None = None,
+    ) -> None:
         with self.lock:
+            # When USB is actively connected, ignore heartbeats from another card on Wi-Fi
+            # so two devices never fight over the global MUTE / READ ALOUD switch.
+            if source_tag == "Wi-Fi" and self.usb_sender is not None:
+                return
             changed = (self.tts_enabled != enabled)
             self.tts_enabled = enabled
             if big_buf is not None:
                 self.big_tts_buf = big_buf
+            if tts_8k is not None:
+                self.tts_8k_supported = tts_8k
         if changed:
             print(f"[TTS] Device switch -> {'READ ALOUD' if enabled else 'MUTE'}", flush=True)
         if not enabled:
@@ -275,6 +293,42 @@ class PageStore:
                 return ("Wi-Fi", self.wifi_sender)
             return (None, None)
 
+    def request_page(
+        self,
+        is_review: bool,
+        page_idx: int,
+        sender_override: Callable[[str], None] | None = None,
+        tag_override: str | None = None,
+    ) -> None:
+        """Coalesced latest-wins page-flip dispatcher with immediate TTS priority yield."""
+        # Yield TTS immediately so no more SLV:AC frames queue ahead of this page
+        self.tts.pause_for_priority(0.30)
+        with self._page_cond:
+            self._pending_page_req = (is_review, page_idx, sender_override, tag_override)
+            if self._page_worker is None or not self._page_worker.is_alive():
+                self._page_worker = threading.Thread(target=self._page_worker_loop, daemon=True)
+                self._page_worker.start()
+            self._page_cond.notify()
+
+    def _page_worker_loop(self) -> None:
+        while True:
+            with self._page_cond:
+                while self._pending_page_req is None:
+                    self._page_cond.wait(timeout=5.0)
+                req = self._pending_page_req
+                self._pending_page_req = None
+            is_review, page_idx, sender_override, tag_override = req
+            try:
+                self.push_page(
+                    is_review=is_review,
+                    page_idx=page_idx,
+                    commit_kind=0,
+                    sender_override=sender_override,
+                    tag_override=tag_override,
+                )
+            except Exception as exc:
+                print(f"[PAGE] Push error: {exc}", flush=True)
+
     def push_page(
         self,
         is_review: bool,
@@ -290,6 +344,7 @@ class PageStore:
             page_idx = max(0, min(page_idx, len(pages) - 1))
             chunks = list(pages[page_idx])
             total = len(pages)
+            big_buf = self.big_tts_buf
 
         if sender_override is not None:
             tag, sender = (tag_override or "REQ"), sender_override
@@ -298,19 +353,29 @@ class PageStore:
         if sender is None:
             return False
 
-        if tag == "USB":
-            sender(f"SLV:P0:{page_idx}:{total}")
-            for chunk in chunks:
-                sender(f"SLV:PC:{chunk}")
-                time.sleep(0.002)
-            sender(f"SLV:PE:{commit_kind}")
-        else:
-            # Coalesce the full page into a single TCP write to avoid dozens of small
-            # TCP_NODELAY packets stalling on high-RTT VPS / high-DTIM Wi-Fi links.
-            lines = [f"SLV:P0:{page_idx}:{total}"]
-            lines.extend(f"SLV:PC:{chunk}" for chunk in chunks)
-            lines.append(f"SLV:PE:{commit_kind}")
-            sender("\n".join(lines))
+        drain_s = 0.02 if tag == "USB" else 0.18
+        with self.tts.priority_hold(drain_s=drain_s):
+            if tag == "USB":
+                sender(f"SLV:P0:{page_idx}:{total}")
+                for chunk in chunks:
+                    sender(f"SLV:PC:{chunk}")
+                    time.sleep(0.002)
+                sender(f"SLV:PE:{commit_kind}")
+            else:
+                # Re-chunk Base64 into 720-char lines for v6.0+ firmware (line[1152]),
+                # cutting ~60 SLV:PC lines down to ~13 and shrinking wire overhead + mutex ops.
+                if big_buf:
+                    full_b64 = "".join(chunks)
+                    wire_chunks = [full_b64[i : i + 720] for i in range(0, len(full_b64), 720)]
+                else:
+                    wire_chunks = chunks
+                # Coalesce the full page into a single TCP write to avoid dozens of small
+                # TCP_NODELAY packets stalling on high-RTT VPS / high-DTIM Wi-Fi links.
+                lines = [f"SLV:P0:{page_idx}:{total}"]
+                lines.extend(f"SLV:PC:{chunk}" for chunk in wire_chunks)
+                lines.append(f"SLV:PE:{commit_kind}")
+                sender("\n".join(lines))
+                chunks = wire_chunks
         label = "REVIEW" if is_review else "REPLY"
         print(f"[{label}->{tag}] Sent page {page_idx + 1}/{total} ({len(chunks)} chunks, kind={commit_kind})", flush=True)
         return True
@@ -340,8 +405,9 @@ class PageStore:
             md = self.last_reply_md
             enabled = self.tts_enabled
             big_buf = self.big_tts_buf
+            allow_8k = self.tts_8k_supported
         if enabled and md:
-            self.tts.speak_async(md, sender, tag, big_buf=big_buf)
+            self.tts.speak_async(md, sender, tag, big_buf=big_buf, allow_8k=allow_8k)
 
     def update_reply(self, markdown_text: str) -> None:
         if self.ota_active:
@@ -368,13 +434,14 @@ class PageStore:
             self.reply_pages = pages
             speak_now = self.tts_enabled
             big_buf = self.big_tts_buf
+            allow_8k = self.tts_8k_supported
         print(f"[REPLY] Rendered {len(pages)} page(s) in {dt:.2f}s ({len(markdown_text)} chars)", flush=True)
         tag, sender = self._active_sender()
         if sender is None or tag is None:
             return
         self.push_page(is_review=False, page_idx=0, commit_kind=1, sender_override=sender, tag_override=tag)
         if speak_now:
-            self.tts.speak_async(markdown_text, sender, tag, big_buf=big_buf)
+            self.tts.speak_async(markdown_text, sender, tag, big_buf=big_buf, allow_8k=allow_8k)
 
 
 def extract_latest_reply(transcript_path: Path) -> tuple[int, str] | None:
@@ -562,6 +629,8 @@ class SLVSession:
                 self.page_store.set_tts_enabled(
                     bool(payload[0] & FLAG_TTS_ON),
                     big_buf=bool(payload[0] & FLAG_BIG_TTS_BUF),
+                    source_tag=self.source_tag,
+                    tts_8k=bool(payload[0] & FLAG_TTS_8K),
                 )
             self.send_line("SLV:PING")
             return
@@ -572,18 +641,14 @@ class SLVSession:
             return
 
         if ptype == PKT_TTS_REPLAY:
-            self.page_store.set_tts_enabled(True)
+            self.page_store.set_tts_enabled(True, source_tag=self.source_tag)
             self.page_store.replay_tts(self.send_line, self.source_tag)
             return
 
         if ptype == PKT_PAGE_REQ:
             target = payload[0] if len(payload) >= 1 else 0
             is_review = bool(payload[1]) if len(payload) >= 2 else False
-            threading.Thread(
-                target=self.page_store.push_page,
-                args=(is_review, target, 0, self.send_line, self.source_tag),
-                daemon=True,
-            ).start()
+            self.page_store.request_page(is_review, target, self.send_line, self.source_tag)
             return
 
         if ptype == PKT_CONFIRM:
@@ -618,6 +683,8 @@ class SLVSession:
             self.page_store.set_tts_enabled(
                 bool(flags & FLAG_TTS_ON),
                 big_buf=bool(flags & FLAG_BIG_TTS_BUF),
+                source_tag=self.source_tag,
+                tts_8k=bool(flags & FLAG_TTS_8K),
             )
             self.sample_rate = sr if 8000 <= sr <= 48000 else 16000
             self.pcm_chunks = []
@@ -660,6 +727,8 @@ class SLVSession:
             self.page_store.set_tts_enabled(
                 bool(flags & FLAG_TTS_ON),
                 big_buf=bool(flags & FLAG_BIG_TTS_BUF),
+                source_tag=self.source_tag,
+                tts_8k=bool(flags & FLAG_TTS_8K),
             )
             pcm = b"".join(self.pcm_chunks)
             got_frames = len(self.pcm_chunks)
@@ -1077,7 +1146,7 @@ class DualModeVoiceDaemon:
                 return
 
             chunk_size = 768
-            window_chunks = 64  # 48 KB per ACK window (4x faster over high-latency VPS)
+            window_chunks = 32  # 24 KB per ACK window (resilient over high-RTT/lossy VPS)
             sent = 0
             chunks_in_win = 0
             last_pct = -1
@@ -1095,7 +1164,7 @@ class DualModeVoiceDaemon:
                 if chunks_in_win >= window_chunks or sent >= total:
                     self.page_store.ota_ack_ev.clear()
                     sender("SLV:OS")
-                    if not self.page_store.ota_ack_ev.wait(timeout=12.0):
+                    if not self.page_store.ota_ack_ev.wait(timeout=25.0):
                         sender("SLV:OA")
                         report(f"ERR OTA sync timeout at {sent}/{total} bytes")
                         return
@@ -1116,7 +1185,7 @@ class DualModeVoiceDaemon:
 
             self.page_store.ota_ack_ev.clear()
             sender("SLV:OE")
-            if not self.page_store.ota_ack_ev.wait(timeout=12.0) or self.page_store.ota_ack_status != 2:
+            if not self.page_store.ota_ack_ev.wait(timeout=25.0) or self.page_store.ota_ack_status != 2:
                 report(f"ERR OTA finalize failed (status={self.page_store.ota_ack_status})")
                 return
             dt = time.monotonic() - t0
@@ -1223,7 +1292,7 @@ def main() -> int:
         signal.signal(signal.SIGTERM, stop_handler)
 
     print(
-        f"[HOST] Ready v6.4 ({sys.platform}, USB + Wi-Fi/VPS + Wireless OTA + Antigravity/Codex/Claude, "
+        f"[HOST] Ready v6.5 ({sys.platform}, USB + Wi-Fi/VPS + 8kHz Remote TTS + Wireless OTA + Antigravity/Codex/Claude, "
         f"TCP auth={'ON' if daemon.auth_token else 'OFF'}, "
         f"USB auth auto-sync={'ON' if daemon.sync_auth_usb else 'OFF'})!",
         flush=True,

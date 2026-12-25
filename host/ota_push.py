@@ -24,7 +24,7 @@ def main() -> int:
 
     req = json.dumps({"action": "ota", "path": str(bin_path), "prefer": args.prefer}).encode("utf-8")
     with socket.create_connection(("127.0.0.1", args.port), timeout=5.0) as s:
-        s.settimeout(180.0)
+        s.settimeout(300.0)
         s.sendall(req)
         buf = b""
         ok = False
