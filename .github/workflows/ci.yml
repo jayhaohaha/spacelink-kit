@@ -22,7 +22,9 @@ jobs:
           bash -n scripts/setup_vps.sh scripts/install_linux.sh scripts/install_macos.command scripts/flash_firmware.sh scripts/ota_upgrade.sh scripts/restore_factory.sh vps/provision_guest.sh
 
       - name: Run unit & multi-user isolation tests
-        run: python3 spacelink.py test
+        run: |
+          python3 -m pip install -q numpy
+          python3 spacelink.py test
 
       - name: Doctor JSON smoke check
         run: python3 spacelink.py doctor --json

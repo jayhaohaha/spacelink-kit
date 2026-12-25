@@ -710,7 +710,7 @@ class SLVSession:
                 res = self.asr_engine.transcribe(pcm, sample_rate=sample_rate)
             text = res.text
             print(
-                f"[{self.source_tag}][ASR] ({res.elapsed_s:.2f}s, lang={res.lang}({res.lang_prob:.2f}), "
+                f"[{self.source_tag}][ASR] ({res.elapsed_s:.2f}s, {res.engine}, lang={res.lang}({res.lang_prob:.2f}), "
                 f"peak={res.raw_peak:.2f}->{res.norm_peak:.2f}, review={review_mode}, bg_ai={bg_ai_mode}) -> {text!r}",
                 flush=True,
             )
@@ -1159,6 +1159,16 @@ def main() -> int:
         choices=("auto", "whisper", "whisper-small", "whisper-turbo", "sensevoice"),
         default="auto",
     )
+    parser.add_argument(
+        "--asr-lang",
+        default=os.environ.get("SPACELINK_ASR_LANG", "zh"),
+        help="Preferred ASR language ('zh' handles Mandarin+English code-switching best; use 'auto' or 'en' if needed)",
+    )
+    parser.add_argument(
+        "--no-cloud-asr",
+        action="store_true",
+        help="Force local offline ASR only (ignore ~/.config/spacelink-voice/asr_cloud.json)",
+    )
     parser.add_argument("--model-dir", type=Path, default=resolve_default_model_dir())
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument(
@@ -1189,6 +1199,8 @@ def main() -> int:
         backend=args.asr_engine,
         num_threads=args.threads,
         sensevoice_dir=args.model_dir,
+        language=args.asr_lang,
+        disable_cloud=args.no_cloud_asr,
     )
     daemon = DualModeVoiceDaemon(
         asr_engine=asr_engine,

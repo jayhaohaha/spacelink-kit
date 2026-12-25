@@ -1,6 +1,7 @@
 # Secrets, user configs & private backups (NEVER commit!)
 auth_token
 *.token
+asr_cloud.json
 users.json
 vps/users.json
 state.json
