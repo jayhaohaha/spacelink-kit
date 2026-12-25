@@ -171,6 +171,7 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
         ar, aw = await asyncio.open_connection("127.0.0.1", self.router_port)
         aw.write(router.build_auth_frame(self.alice_token))
         await aw.drain()
+        self.assertEqual(await self._read_line(ar), "SLV:USER:alice")
         self.assertEqual(await self._read_line(ar), "SLV:TGT:MAC:1")
         self.assertEqual(await self._read_line(ar), "SLV:PING")
 
@@ -195,6 +196,7 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
         br, bw = await asyncio.open_connection("127.0.0.1", self.router_port)
         bw.write(router.build_auth_frame(self.bob_token))
         await bw.drain()
+        self.assertEqual(await self._read_line(br), "SLV:USER:bob")
         self.assertEqual(await self._read_line(br), "SLV:TGT:LNX:2")
         self.assertEqual(await self._read_line(br), "SLV:PING")
 
@@ -272,12 +274,14 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
         ar1, aw1 = await asyncio.open_connection("127.0.0.1", self.router_port)
         aw1.write(router.build_auth_frame(self.alice_token))
         await aw1.drain()
+        self.assertEqual(await self._read_line(ar1), "SLV:USER:alice")
         self.assertEqual(await self._read_line(ar1), "SLV:TGT:MAC:1")
         self.assertEqual(await self._read_line(ar1), "SLV:PING")
 
         br, bw = await asyncio.open_connection("127.0.0.1", self.router_port)
         bw.write(router.build_auth_frame(self.bob_token))
         await bw.drain()
+        self.assertEqual(await self._read_line(br), "SLV:USER:bob")
         self.assertEqual(await self._read_line(br), "SLV:TGT:LNX:2")
         self.assertEqual(await self._read_line(br), "SLV:PING")
 
@@ -285,6 +289,7 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
         ar2, aw2 = await asyncio.open_connection("127.0.0.1", self.router_port)
         aw2.write(router.build_auth_frame(self.alice_token))
         await aw2.drain()
+        self.assertEqual(await self._read_line(ar2), "SLV:USER:alice")
         self.assertEqual(await self._read_line(ar2), "SLV:TGT:MAC:1")
         self.assertEqual(await self._read_line(ar2), "SLV:PING")
 
@@ -412,8 +417,10 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
                 cr, cw = await asyncio.open_connection("127.0.0.1", port)
                 cw.write(router.build_auth_frame(b"charlie_own_token_32chars_abcdef"))
                 await cw.drain()
+                line0 = await self._read_line(cr, timeout=3.0)
                 line1 = await self._read_line(cr, timeout=3.0)
                 line2 = await self._read_line(cr, timeout=3.0)
+                self.assertEqual(line0, "SLV:USER:charlie")
                 self.assertEqual(line1, "SLV:TGT:LNX-OFF:1")
                 self.assertEqual(line2, "SLV:ERR:LNX sleeping")
                 self.assertEqual(wrong_be.authed_connections, 0)

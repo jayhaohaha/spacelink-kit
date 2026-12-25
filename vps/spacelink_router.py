@@ -765,6 +765,8 @@ class CardRouterSession:
         return True
 
     async def run(self) -> None:
+        if self.user.user_id and self.user.user_id != "default":
+            await self.send_card_line(f"SLV:USER:{self.user.user_id}")
         await self.connect_backend(prefer_next=False)
         rx_buf = bytearray()
         try:
