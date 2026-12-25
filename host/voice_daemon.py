@@ -148,6 +148,7 @@ class PageStore:
         self._page_cond = threading.Condition()
         self._pending_page_req: tuple[bool, int, Callable[[str], None] | None, str | None] | None = None
         self._page_worker: threading.Thread | None = None
+        self._last_sent_page: tuple[bool, int, float] | None = None
 
     def on_ota_ack(self, status: int, offset: int) -> None:
         self.ota_ack_status = status
@@ -318,6 +319,12 @@ class PageStore:
                 req = self._pending_page_req
                 self._pending_page_req = None
             is_review, page_idx, sender_override, tag_override = req
+            # Suppress stale duplicate page requests sent while the previous identical page
+            # was still crossing a high-RTT VPS link (prevents screen jumping back to an older page!).
+            with self.lock:
+                prev = self._last_sent_page
+            if prev is not None and prev[0] == is_review and prev[1] == page_idx and (time.monotonic() - prev[2]) < 1.2:
+                continue
             try:
                 self.push_page(
                     is_review=is_review,
@@ -353,7 +360,7 @@ class PageStore:
         if sender is None:
             return False
 
-        drain_s = 0.02 if tag == "USB" else 0.18
+        drain_s = 0.02 if tag == "USB" else 0.35
         with self.tts.priority_hold(drain_s=drain_s):
             if tag == "USB":
                 sender(f"SLV:P0:{page_idx}:{total}")
@@ -376,6 +383,8 @@ class PageStore:
                 lines.append(f"SLV:PE:{commit_kind}")
                 sender("\n".join(lines))
                 chunks = wire_chunks
+        with self.lock:
+            self._last_sent_page = (is_review, page_idx, time.monotonic())
         label = "REVIEW" if is_review else "REPLY"
         print(f"[{label}->{tag}] Sent page {page_idx + 1}/{total} ({len(chunks)} chunks, kind={commit_kind})", flush=True)
         return True
@@ -388,6 +397,7 @@ class PageStore:
             self.draft_text = text
             self.draft_bg_ai = bg_ai
             self.draft_pages = pages
+            self._last_sent_page = None
         notify_desktop("Spacelink 后台AI待审核 (按OK发送)" if bg_ai else "Spacelink 待审核 (按OK发送)", text)
         self.push_page(is_review=True, page_idx=0, commit_kind=2, sender_override=sender, tag_override=tag)
 
@@ -432,6 +442,7 @@ class PageStore:
         dt = time.monotonic() - t0
         with self.lock:
             self.reply_pages = pages
+            self._last_sent_page = None
             speak_now = self.tts_enabled
             big_buf = self.big_tts_buf
             allow_8k = self.tts_8k_supported

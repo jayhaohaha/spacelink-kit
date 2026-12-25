@@ -90,7 +90,7 @@ class TestTTSAndPaging(unittest.TestCase):
             if line == "SLV:AE":
                 done_ev.set()
 
-        tts = TTSStreamer()
+        tts = TTSStreamer(auto_load_local=False)
         with mock.patch.object(tts_streamer, "_synth_ulaw_async", side_effect=fake_synth):
             t0 = time.monotonic()
             tts.speak_async(s0 + s1 + s2, fake_send, tag="Wi-Fi", big_buf=True)
@@ -124,7 +124,7 @@ class TestTTSAndPaging(unittest.TestCase):
         self.assertGreater(i3, i2)
 
     def test_page_priority_yields_tts_and_rechunks_v6(self) -> None:
-        tts = TTSStreamer()
+        tts = TTSStreamer(auto_load_local=False)
         store = PageStore(tts)
         store.set_tts_enabled(True, big_buf=True, source_tag="Wi-Fi")
 
@@ -183,7 +183,7 @@ class TestTTSAndPaging(unittest.TestCase):
         self.assertEqual(base64.b64decode(rejoined), raw_rle)
 
     def test_request_page_coalesces_rapid_presses(self) -> None:
-        tts = TTSStreamer()
+        tts = TTSStreamer(auto_load_local=False)
         store = PageStore(tts)
         store.set_tts_enabled(True, big_buf=True, source_tag="Wi-Fi")
         store.reply_pages = [["AAAA"], ["BBBB"], ["CCCC"], ["DDDD"], ["EEEE"]]
@@ -218,8 +218,14 @@ class TestTTSAndPaging(unittest.TestCase):
         # Must only send page 0 (in flight) and page 4 (latest), skipping 1, 2, 3!
         self.assertEqual(sent_pages, [0, 4])
 
+        # Immediate duplicate request for page 4 (e.g. user double-pressed DOWN before RTT return)
+        # must be suppressed so stale copies never jump the card back later.
+        store.request_page(False, 4, slow_sender, "Wi-Fi")
+        time.sleep(0.15)
+        self.assertEqual(sent_pages, [0, 4])
+
     def test_usb_active_ignores_wifi_tts_heartbeat_conflict(self) -> None:
-        tts = TTSStreamer()
+        tts = TTSStreamer(auto_load_local=False)
         store = PageStore(tts)
         store.set_sender("USB", lambda _: None)
         store.set_tts_enabled(True, big_buf=True, source_tag="USB")
@@ -283,7 +289,7 @@ class TestTTSAndPaging(unittest.TestCase):
             if line == "SLV:AE":
                 done.set()
 
-        tts = TTSStreamer()
+        tts = TTSStreamer(auto_load_local=False)
         with mock.patch.object(tts_streamer, "_synth_ulaw_async", side_effect=fake_synth_sr):
             tts.speak_async("测试八千赫兹省流模式。", rec, tag="Wi-Fi", big_buf=True, allow_8k=True)
             self.assertTrue(done.wait(timeout=4.0))
@@ -297,6 +303,67 @@ class TestTTSAndPaging(unittest.TestCase):
             for ln in pkt.split("\n"):
                 self.assertTrue(ln.startswith("SLV:AC:"))
                 self.assertLess(len(ln), 1152)
+
+    def test_local_tts_fast_path_and_resample(self) -> None:
+        import numpy as np
+
+        # Verify 44100 -> 8000 anti-aliased resampling + gentle loudness leveling to comfortable medium volume
+        t = np.linspace(0.0, 0.5, 22050, endpoint=False, dtype=np.float32)
+        quiet_sine = 0.10 * np.sin(2.0 * np.pi * 440.0 * t)
+        pcm = tts_streamer._resample_float32_to_pcm16(quiet_sine, 44100, 8000, normalize_loudness=True)
+        self.assertEqual(pcm.dtype, np.int16)
+        self.assertAlmostEqual(pcm.size, 4000, delta=2)
+        peak = int(np.max(np.abs(pcm)))
+        self.assertGreater(peak, 7000)
+        self.assertLess(peak, 15000)
+
+        # Verify VPS edge page cache captures reply pages and invalidates on new reply (SLV:PE:1)
+        user = spacelink_router.UserConfig(
+            user_id="alice",
+            token=b"0123456789abcdef",
+            backends=(spacelink_router.BackendConfig("LNX", "127.0.0.1", 18804, True),),
+        )
+        sess = spacelink_router.CardRouterSession(
+            card_r=None,  # type: ignore[arg-type]
+            card_w=None,  # type: ignore[arg-type]
+            user=user,
+            auth_frame=b"",
+            peer="1.2.3.4:1234",
+        )
+        sess._filter_backend_lines([b"SLV:P0:0:2\n", b"SLV:PC:AAA\n", b"SLV:PE:1\n"], card_sendq=0, now=10.0)
+        sess._filter_backend_lines([b"SLV:P0:1:2\n", b"SLV:PC:BBB\n", b"SLV:PE:0\n"], card_sendq=0, now=11.0)
+        self.assertIn(0, sess.reply_page_cache)
+        self.assertIn(1, sess.reply_page_cache)
+        self.assertEqual(sess.reply_page_cache[0], b"SLV:P0:0:2\nSLV:PC:AAA\nSLV:PE:0\n")
+        # New reply (SLV:PE:1) must clear old cached page 1
+        sess._filter_backend_lines([b"SLV:P0:0:1\n", b"SLV:PC:CCC\n", b"SLV:PE:1\n"], card_sendq=0, now=20.0)
+        self.assertNotIn(1, sess.reply_page_cache)
+        self.assertEqual(sess.reply_page_cache[0], b"SLV:P0:0:1\nSLV:PC:CCC\nSLV:PE:0\n")
+
+        class FakeLocalTTS:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, int]] = []
+
+            def synth_ulaw(self, text: str, target_sr: int) -> bytes:
+                self.calls.append((text, target_sr))
+                return b"\x66" * (target_sr // 2)
+
+        fake = FakeLocalTTS()
+        sent: list[str] = []
+        done = threading.Event()
+
+        def rec(line: str) -> None:
+            sent.append(line)
+            if line == "SLV:AE":
+                done.set()
+
+        tts = TTSStreamer(local_tts=fake)  # type: ignore[arg-type]
+        tts.speak_async("首句极速开声，后面继续流畅朗读。", rec, tag="Wi-Fi", big_buf=True, allow_8k=True)
+        self.assertTrue(done.wait(timeout=3.0))
+        self.assertEqual(sent[0], "SLV:A0:8000")
+        self.assertEqual(sent[-1], "SLV:AE")
+        self.assertGreaterEqual(len(fake.calls), 1)
+        self.assertTrue(all(sr == 8000 for _, sr in fake.calls))
 
 
 if __name__ == "__main__":
