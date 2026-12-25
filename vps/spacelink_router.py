@@ -49,9 +49,9 @@ PKT_AUTH = 0x0A
 PKT_TARGET_NEXT = 0x0D
 
 # Cap VPS->card kernel Send-Q for droppable SLV:AC audio chunks so slow/lossy cross-ocean
-# links never build up 100KB+ of bufferbloat that freezes page flips & control messages.
-TTS_MAX_CARD_SENDQ = int(os.environ.get("SLV_TTS_MAX_SENDQ", "24576"))
-CARD_NOTSENT_LOWAT = int(os.environ.get("SLV_CARD_NOTSENT_LOWAT", "16384"))
+# links never build up bufferbloat that freezes page flips & control messages.
+TTS_MAX_CARD_SENDQ = int(os.environ.get("SLV_TTS_MAX_SENDQ", "10240"))
+CARD_NOTSENT_LOWAT = int(os.environ.get("SLV_CARD_NOTSENT_LOWAT", "6144"))
 
 MIN_TOKEN_LEN = 16
 MAX_TOKEN_LEN = 47  # Firmware s_auth_token buffer holds up to 47 ASCII chars
@@ -475,6 +475,11 @@ class CardRouterSession:
         self.closed = False
         self.page_prio_until: float = 0.0
         self.tts_shed_until: float = 0.0
+        # Per-session edge cache of already-transferred reply pages (page_idx -> SLV:P0..SLV:PE:0 bytes)
+        # so flipping back to viewed pages serves directly from VPS at half the RTT!
+        self.reply_page_cache: dict[int, bytes] = {}
+        self._cap_page_idx: int | None = None
+        self._cap_page_lines: list[bytes] = []
 
     def _log(self, msg: str) -> None:
         print(f"[ROUTER][user={self.user.user_id}] {msg}", flush=True)
@@ -515,16 +520,51 @@ class CardRouterSession:
             self.be_w = None
         self.be_r = None
         self.target_online = False
+        self.reply_page_cache.clear()
+        self._cap_page_idx = None
+        self._cap_page_lines.clear()
 
     def _filter_backend_lines(self, lines: list[bytes], card_sendq: int, now: float) -> bytes:
         """Forward all control/page/OTA lines immediately while shedding excess SLV:AC audio
-        when a page flip is in flight, TTS was just stopped, or card Send-Q exceeds cap."""
+        when a page flip is in flight, TTS was just stopped, or card Send-Q exceeds cap.
+        Also edge-caches reply pages so revisits serve directly from VPS at half the RTT."""
         out: list[bytes] = []
         est_q = card_sendq
         for ln in lines:
-            if ln.startswith((b"SLV:P0:", b"SLV:PC:", b"SLV:PE:")):
-                # Keep audio yielded briefly after page lines so the page clears the pipe first
-                self.page_prio_until = max(self.page_prio_until, now + 0.35)
+            if ln.startswith(b"SLV:P0:"):
+                self.page_prio_until = max(self.page_prio_until, now + 0.45)
+                try:
+                    pg = int(ln[7:].split(b":", 1)[0])
+                    self._cap_page_idx = pg
+                    self._cap_page_lines = [ln]
+                except Exception:
+                    self._cap_page_idx = None
+                    self._cap_page_lines.clear()
+                out.append(ln)
+                est_q += len(ln)
+                continue
+            if ln.startswith(b"SLV:PC:"):
+                self.page_prio_until = max(self.page_prio_until, now + 0.45)
+                if self._cap_page_idx is not None and len(self._cap_page_lines) < 256:
+                    self._cap_page_lines.append(ln)
+                out.append(ln)
+                est_q += len(ln)
+                continue
+            if ln.startswith(b"SLV:PE:"):
+                self.page_prio_until = max(self.page_prio_until, now + 0.45)
+                try:
+                    kind = int(ln[7:].strip())
+                except Exception:
+                    kind = -1
+                if kind == 1:
+                    # Brand-new AI reply arrived -> invalidate previous reply's cached pages
+                    self.reply_page_cache.clear()
+                if self._cap_page_idx is not None and kind in (0, 1):
+                    cached = b"".join(self._cap_page_lines) + b"SLV:PE:0\n"
+                    if len(self.reply_page_cache) < 16:
+                        self.reply_page_cache[self._cap_page_idx] = cached
+                self._cap_page_idx = None
+                self._cap_page_lines.clear()
                 out.append(ln)
                 est_q += len(ln)
                 continue
@@ -769,6 +809,17 @@ class CardRouterSession:
                         # Immediately pause downstream SLV:AC audio on the VPS while the page request
                         # travels to the PC and the page bitmap returns (eliminates VPS Send-Q lag).
                         self.page_prio_until = max(self.page_prio_until, time.monotonic() + 1.2)
+                        # Edge cache hit: serve previously seen reply pages directly from VPS (half the RTT!)
+                        if plen >= 2 and frame[8] == 0:
+                            req_pg = frame[7]
+                            cached_page = self.reply_page_cache.get(req_pg)
+                            if cached_page is not None:
+                                try:
+                                    self.card_w.write(cached_page)
+                                    await self.card_w.drain()
+                                except Exception:
+                                    pass
+                                continue
                     elif ptype in (PKT_TTS_STOP, PKT_START):
                         # Drop stale in-flight SLV:AC already queued inside the SSH tunnel
                         self.tts_shed_until = max(self.tts_shed_until, time.monotonic() + 1.2)
