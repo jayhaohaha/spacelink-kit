@@ -1,0 +1,34 @@
+# Secrets, user configs & private backups (NEVER commit!)
+auth_token
+*.token
+users.json
+vps/users.json
+state.json
+guests/
+backups/
+card_backup/
+*_ed25519
+*_ed25519.pub
+*.pem
+*.key
+.env
+*.zip
+
+# Python & offline ASR models
+host/.venv/
+.venv/
+**/__pycache__/
+*.pyc
+models/
+
+# ESP-IDF build outputs
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/dependencies.lock
+
+# OS & editor junk
+*.log
+.DS_Store
+Thumbs.db

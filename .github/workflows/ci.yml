@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Syntax check Python & Bash scripts
+        run: |
+          python3 -m py_compile spacelink.py vps/spacelink_router.py vps/manage_users.py host/voice_daemon.py host/provision_remote.py host/platform_io.py host/agent_watcher.py host/bg_ai.py host/ota_push.py tests/*.py
+          bash -n scripts/setup_vps.sh scripts/install_linux.sh scripts/install_macos.command scripts/flash_firmware.sh scripts/ota_upgrade.sh scripts/restore_factory.sh vps/provision_guest.sh
+
+      - name: Run unit & multi-user isolation tests
+        run: python3 spacelink.py test
+
+      - name: Doctor JSON smoke check
+        run: python3 spacelink.py doctor --json

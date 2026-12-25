@@ -1,0 +1,34 @@
+{
+  "users": [
+    {
+      "id": "alice",
+      "token": "REPLACE_WITH_ALICE_32CHAR_HEX_TOKEN",
+      "backends": [
+        {
+          "name": "MAC",
+          "host": "127.0.0.1",
+          "port": 18801,
+          "primary": true
+        }
+      ]
+    },
+    {
+      "id": "bob",
+      "token": "REPLACE_WITH_BOB_32CHAR_HEX_TOKEN00",
+      "backends": [
+        {
+          "name": "LNX",
+          "host": "127.0.0.1",
+          "port": 18802,
+          "primary": true
+        },
+        {
+          "name": "WIN",
+          "host": "127.0.0.1",
+          "port": 18803,
+          "primary": false
+        }
+      ]
+    }
+  ]
+}
