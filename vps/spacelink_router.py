@@ -30,6 +30,8 @@ import os
 import signal
 import socket
 import struct
+import time
+from collections import deque
 from pathlib import Path
 
 MAGIC = b"SLV1"
@@ -50,6 +52,83 @@ LISTEN_PORT = int(os.environ.get("SLV_ROUTER_PORT", "18765"))
 USERS_FILE = Path(os.environ.get("SLV_USERS_FILE", "/opt/spacelink-router/users.json"))
 TOKEN_FILE = Path(os.environ.get("SLV_TOKEN_FILE", "/opt/spacelink-router/auth_token"))
 STATE_FILE = Path(os.environ.get("SLV_STATE_FILE", "/opt/spacelink-router/state.json"))
+
+MAX_UNAUTH_CONNS = int(os.environ.get("SLV_MAX_UNAUTH_CONNS", "16"))
+AUTH_FAIL_LIMIT = int(os.environ.get("SLV_AUTH_FAIL_LIMIT", "5"))
+AUTH_FAIL_WINDOW_S = float(os.environ.get("SLV_AUTH_FAIL_WINDOW", "60"))
+AUTH_BAN_SECONDS = float(os.environ.get("SLV_AUTH_BAN_SECONDS", "1800"))
+
+
+class AuthAbuseGuard:
+    """In-memory anti-scan / anti-bruteforce guard for unauthenticated probes.
+
+    Tracks failed handshakes per source IP and silently drops banned IPs before
+    reading any payload, keeping the router stealthy against port scanners,
+    HTTP/TLS crawlers, and brute-force tools while preventing log flooding.
+    """
+
+    def __init__(
+        self,
+        fail_limit: int = AUTH_FAIL_LIMIT,
+        window_s: float = AUTH_FAIL_WINDOW_S,
+        ban_s: float = AUTH_BAN_SECONDS,
+        max_unauth_conns: int = MAX_UNAUTH_CONNS,
+    ) -> None:
+        self.fail_limit = max(1, fail_limit)
+        self.window_s = max(1.0, window_s)
+        self.ban_s = max(1.0, ban_s)
+        self.max_unauth_conns = max(1, max_unauth_conns)
+        self._failures: dict[str, deque[float]] = {}
+        self._banned_until: dict[str, float] = {}
+        self._in_flight_unauth: int = 0
+
+    def _prune(self, now: float) -> None:
+        expired = [ip for ip, until in self._banned_until.items() if now >= until]
+        for ip in expired:
+            self._banned_until.pop(ip, None)
+        if len(self._failures) > 4096:
+            cutoff = now - self.window_s
+            stale = [ip for ip, dq in self._failures.items() if not dq or dq[-1] < cutoff]
+            for ip in stale:
+                self._failures.pop(ip, None)
+
+    def is_banned(self, ip: str, now: float | None = None) -> bool:
+        t = time.monotonic() if now is None else now
+        until = self._banned_until.get(ip)
+        if until is None:
+            return False
+        if t >= until:
+            self._banned_until.pop(ip, None)
+            return False
+        return True
+
+    def try_enter_unauth(self) -> bool:
+        if self._in_flight_unauth >= self.max_unauth_conns:
+            return False
+        self._in_flight_unauth += 1
+        return True
+
+    def leave_unauth(self) -> None:
+        if self._in_flight_unauth > 0:
+            self._in_flight_unauth -= 1
+
+    def record_failure(self, ip: str, now: float | None = None) -> bool:
+        """Record a failed handshake. Returns True if this IP just crossed into ban state."""
+        t = time.monotonic() if now is None else now
+        self._prune(t)
+        dq = self._failures.setdefault(ip, deque())
+        cutoff = t - self.window_s
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        dq.append(t)
+        if len(dq) >= self.fail_limit:
+            self._banned_until[ip] = t + self.ban_s
+            self._failures.pop(ip, None)
+            return True
+        return False
+
+    def record_success(self, ip: str) -> None:
+        self._failures.pop(ip, None)
 
 
 def _enable_tcp_keepalive(sock: socket.socket, idle: int = 15, interval: int = 5, count: int = 3) -> None:
@@ -650,10 +729,12 @@ async def start_router_server(
     token_file: Path | None = None,
     state_file: Path | None = None,
     backend_idle_timeout: float = 15.0,
+    abuse_guard: AuthAbuseGuard | None = None,
 ) -> tuple[asyncio.base_events.Server, set[CardRouterSession], dict[str, list[UserConfig]]]:
     users, mode_desc = load_users_config(users_file=users_file, token_file=token_file)
     config_holder: dict[str, list[UserConfig]] = {"users": users}
     active_sessions: set[CardRouterSession] = set()
+    guard = abuse_guard if abuse_guard is not None else AuthAbuseGuard()
 
     print(
         f"[ROUTER] Spacelink Router listening on {host}:{port} | mode={mode_desc} | "
@@ -661,24 +742,51 @@ async def start_router_server(
         flush=True,
     )
 
+    async def _silent_drop(writer: asyncio.StreamWriter) -> None:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+
     async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer_info = writer.get_extra_info("peername")
-        peer = f"{peer_info[0]}:{peer_info[1]}" if peer_info else "?"
+        peer_ip = str(peer_info[0]) if peer_info else "?"
+        peer = f"{peer_ip}:{peer_info[1]}" if peer_info else "?"
+
+        # Stealth drop banned IPs immediately without reading bytes or flooding logs
+        if guard.is_banned(peer_ip):
+            await _silent_drop(writer)
+            return
+
+        if not guard.try_enter_unauth():
+            await _silent_drop(writer)
+            return
+
         sock = writer.get_extra_info("socket")
         if sock is not None:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             _enable_tcp_keepalive(sock)
 
-        auth_res = await read_first_auth_frame(reader, config_holder["users"])
+        try:
+            auth_res = await read_first_auth_frame(reader, config_holder["users"])
+        finally:
+            guard.leave_unauth()
+
         if auth_res is None:
+            just_banned = guard.record_failure(peer_ip)
+            # Standard log line also consumed by fail2ban filter
             print(f"[ROUTER][AUTH] Rejected unauthenticated client: {peer}", flush=True)
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            if just_banned:
+                print(
+                    f"[ROUTER][SECURITY] Auto-banned {peer_ip} for {int(guard.ban_s)}s "
+                    f"after {guard.fail_limit} invalid probes",
+                    flush=True,
+                )
+            await _silent_drop(writer)
             return
 
+        guard.record_success(peer_ip)
         user, auth_frame = auth_res
         print(f"[ROUTER][AUTH] Card verified for user={user.user_id}: {peer}", flush=True)
 

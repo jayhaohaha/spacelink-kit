@@ -308,6 +308,55 @@ class MultiUserRouterAsyncTests(unittest.IsolatedAsyncioTestCase):
             except Exception:
                 pass
 
+    async def test_anti_scan_auto_ban_and_stealth_drop(self) -> None:
+        """Repeated HTTP crawler / invalid-token probes get zero banner and trigger IP auto-ban."""
+        guard = router.AuthAbuseGuard(fail_limit=3, window_s=60.0, ban_s=60.0, max_unauth_conns=8)
+        srv, sess_set, _ = await router.start_router_server(
+            host="127.0.0.1",
+            port=0,
+            users_file=self.users_file,
+            state_file=self.tmp / "ban_state.json",
+            abuse_guard=guard,
+        )
+        port = srv.sockets[0].getsockname()[1]
+        try:
+            # 3 scanner/crawler probes -> zero response bytes each time, then IP is banned
+            for probe in (
+                b"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+                b"POST /api HTTP/1.1\r\n\r\n",
+                router.build_auth_frame(b"wrong_token_scanner_12345678"),
+            ):
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                w.write(probe)
+                await w.drain()
+                data = await asyncio.wait_for(r.read(64), timeout=2.0)
+                self.assertEqual(data, b"")
+                w.close()
+                await w.wait_closed()
+
+            self.assertTrue(guard.is_banned("127.0.0.1"))
+
+            # While banned, even a valid auth frame from that IP is silently dropped immediately (EOF or RST)
+            r2, w2 = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                w2.write(router.build_auth_frame(self.alice_token))
+                await w2.drain()
+                data2 = await asyncio.wait_for(r2.read(64), timeout=2.0)
+                self.assertEqual(data2, b"")
+            except (ConnectionResetError, BrokenPipeError):
+                pass
+            finally:
+                w2.close()
+                try:
+                    await w2.wait_closed()
+                except Exception:
+                    pass
+        finally:
+            srv.close()
+            for s in list(sess_set):
+                s.closed = True
+            await srv.wait_closed()
+
     async def test_invalid_token_and_bad_crc_rejected(self) -> None:
         # Unknown token
         r, w = await asyncio.open_connection("127.0.0.1", self.router_port)
@@ -656,6 +705,28 @@ class ConfigAndToolingTests(unittest.TestCase):
             # Active connection exiting clears properly
             ps.set_sender("Wi-Fi", None, expected=new_fn)
             self.assertIsNone(ps.wifi_sender)
+
+    def test_auth_abuse_guard_unit_logic(self) -> None:
+        g = router.AuthAbuseGuard(fail_limit=3, window_s=60.0, ban_s=30.0, max_unauth_conns=2)
+        self.assertTrue(g.try_enter_unauth())
+        self.assertTrue(g.try_enter_unauth())
+        self.assertFalse(g.try_enter_unauth())
+        g.leave_unauth()
+        self.assertTrue(g.try_enter_unauth())
+        g.leave_unauth()
+        g.leave_unauth()
+
+        self.assertFalse(g.record_failure("10.0.0.1", now=100.0))
+        self.assertFalse(g.record_failure("10.0.0.1", now=110.0))
+        # Success clears failure history
+        g.record_success("10.0.0.1")
+        self.assertFalse(g.record_failure("10.0.0.1", now=115.0))
+        self.assertFalse(g.record_failure("10.0.0.1", now=120.0))
+        # 3rd failure triggers ban for 30s
+        self.assertTrue(g.record_failure("10.0.0.1", now=125.0))
+        self.assertTrue(g.is_banned("10.0.0.1", now=154.0))
+        self.assertFalse(g.is_banned("10.0.0.1", now=156.0))
+        self.assertFalse(g.is_banned("10.0.0.2", now=130.0))
 
 
 if __name__ == "__main__":

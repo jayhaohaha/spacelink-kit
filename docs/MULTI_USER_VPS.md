@@ -51,3 +51,19 @@ python3 /opt/spacelink-router/manage_users.py rotate-token alice
 systemctl kill -s HUP spacelink-router.service
 ```
 Any active connection using the revoked token is disconnected immediately upon `SIGHUP`.
+
+## Anti-Scan & Anti-Bruteforce Hardening (Port 18765)
+
+- **Built-in Stealth Guard (`AuthAbuseGuard` in `vps/spacelink_router.py`)**:
+  - Sends **zero banner / zero HTTP response** to unauthenticated probes (stealth against Shodan, Censys, Nmap, and web crawlers).
+  - Caps concurrent unauthenticated handshakes (`SLV_MAX_UNAUTH_CONNS=16`).
+  - Auto-bans any IP after `SLV_AUTH_FAIL_LIMIT=5` invalid probes within `SLV_AUTH_FAIL_WINDOW=60`s for `SLV_AUTH_BAN_SECONDS=1800`s (silent immediate drop without log flooding).
+- **Kernel Firewall Ban with Fail2Ban (`vps/fail2ban/`)**:
+  Copy the bundled filter & jail to your VPS so repeat scanners are blocked directly in `iptables`/`nftables`:
+  ```bash
+  cp vps/fail2ban/filter-spacelink-router.conf /etc/fail2ban/filter.d/spacelink-router.conf
+  cp vps/fail2ban/jail-spacelink-router.conf /etc/fail2ban/jail.d/spacelink-router.conf
+  systemctl reload fail2ban
+  fail2ban-client status spacelink-router
+  ```
+
