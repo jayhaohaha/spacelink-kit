@@ -310,16 +310,22 @@ class ASREngine:
         chosen = backend
         w_dir = whisper_model_dir
         if chosen == "auto":
+            env_backend = os.environ.get("SPACELINK_ASR_BACKEND", "").strip().lower()
+            if env_backend in ("sensevoice", "whisper", "whisper-small", "whisper-turbo"):
+                chosen = env_backend
+        if chosen == "auto":
             if w_dir and (w_dir / "model.bin").exists():
                 chosen = "whisper"
             elif (w_turbo / "model.bin").exists():
                 chosen = "whisper"
                 w_dir = w_turbo
+            elif (s_dir / "model.int8.onnx").exists():
+                # Prefer SenseVoiceSmall over whisper-small when installed: 10x faster on CPU
+                # and much stronger on Mandarin/English code-switching!
+                chosen = "sensevoice"
             elif (w_small / "model.bin").exists():
                 chosen = "whisper"
                 w_dir = w_small
-            elif (s_dir / "model.int8.onnx").exists():
-                chosen = "sensevoice"
             else:
                 chosen = "whisper"
                 w_dir = w_small
@@ -411,6 +417,10 @@ class ASREngine:
     ) -> ASRResult:
         if self._whisper is not None:
             lang_arg = None if self.language in ("", "auto") else self.language
+            dur_s = samples.size / float(sample_rate) if sample_rate > 0 else 0.0
+            # Push-to-talk clips (<20s) are already user-gated: disabling aggressive VAD avoids
+            # slicing quiet syllables and dropping words mid-sentence; keep gentle VAD for >20s.
+            use_vad = dur_s > 20.0
             segments, info = self._whisper.transcribe(
                 samples,
                 language=lang_arg,
@@ -419,14 +429,14 @@ class ASREngine:
                 best_of=5,
                 temperature=0.0,
                 without_timestamps=True,
-                condition_on_previous_text=False,
+                condition_on_previous_text=True,
                 initial_prompt=self.initial_prompt,
-                vad_filter=True,
+                vad_filter=use_vad,
                 vad_parameters={
-                    "threshold": 0.35,
-                    "min_speech_duration_ms": 100,
-                    "min_silence_duration_ms": 350,
-                    "speech_pad_ms": 220,
+                    "threshold": 0.22,
+                    "min_speech_duration_ms": 80,
+                    "min_silence_duration_ms": 800,
+                    "speech_pad_ms": 350,
                 },
                 no_speech_threshold=0.60,
                 log_prob_threshold=-1.0,

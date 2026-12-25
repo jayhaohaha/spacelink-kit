@@ -6,7 +6,7 @@ to set up a Spacelink / FoloToy AI Passport (ESP32-C3) end-to-end from scratch:
 
   ./spacelink.py doctor [--json]      Inspect OS, USB card, deps, ESP-IDF, AI CLIs & services
   ./spacelink.py setup-host           Create host/.venv, install deps, init personal auth_token
-  ./spacelink.py flash                Backup nvs+cardid, build v6.4 (bundled BSP), flash safely
+  ./spacelink.py flash                Backup nvs+cardid, build v6.5 (bundled BSP), flash safely
   ./spacelink.py pair                 Pair USB card with personal token, BYO-VPS, and Wi-Fi
   ./spacelink.py vps-setup            Deploy isolated multi-user router onto YOUR OWN VPS
   ./spacelink.py vps-guest            Create a zero-crosstalk guest channel + tunnel-only SSH user
@@ -375,7 +375,7 @@ python -m esptool --chip esp32c3 -p "{port}" -b 460800 read_flash 0x9000 0x6000 
 python -m esptool --chip esp32c3 -p "{port}" -b 460800 read_flash 0x356000 0x4000 "{backup_dir}/cardid_0x356000.bin"
 sha256sum "{backup_dir}/nvs_0x9000.bin" "{backup_dir}/cardid_0x356000.bin" | tee "{backup_dir}/sha256.txt"
 
-echo "=== [2/3] Flashing Spacelink Voice v6.4 dual-slot OTA layout (nvs & cardid untouched!) ==="
+echo "=== [2/3] Flashing Spacelink Voice v6.5 dual-slot OTA layout (nvs & cardid untouched!) ==="
 python -m esptool --chip esp32c3 -p "{port}" -b 921600 --after hard_reset write_flash \\
   --flash_mode dio --flash_size 8MB --flash_freq 80m \\
   0x0 "{FW_DIR}/build/bootloader/bootloader.bin" \\
@@ -458,7 +458,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--ssh-key", default="", help="SSH private key path for tunnel")
     p_sh.set_defaults(func=cmd_setup_host)
 
-    p_fl = sub.add_parser("flash", help="Backup nvs+cardid, build v6.4 (bundled BSP), and flash safely")
+    p_fl = sub.add_parser("flash", help="Backup nvs+cardid, build v6.5 (bundled BSP), and flash safely")
     p_fl.add_argument("--port", help="Explicit USB serial port")
     p_fl.add_argument("--idf-path", help="Path to ESP-IDF 5.5")
     p_fl.add_argument("--backup-dir", help="Directory for 40KB nvs+cardid backup")

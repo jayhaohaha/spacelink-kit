@@ -23,7 +23,14 @@ Send SIGHUP to reload users.json without restarting the router process.
 from __future__ import annotations
 
 import asyncio
+import array
 from dataclasses import dataclass
+try:
+    import fcntl
+    import termios
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
 import hmac
 import json
 import os
@@ -35,8 +42,16 @@ from collections import deque
 from pathlib import Path
 
 MAGIC = b"SLV1"
+PKT_START = 0x01
+PKT_PAGE_REQ = 0x06
+PKT_TTS_STOP = 0x08
 PKT_AUTH = 0x0A
 PKT_TARGET_NEXT = 0x0D
+
+# Cap VPS->card kernel Send-Q for droppable SLV:AC audio chunks so slow/lossy cross-ocean
+# links never build up 100KB+ of bufferbloat that freezes page flips & control messages.
+TTS_MAX_CARD_SENDQ = int(os.environ.get("SLV_TTS_MAX_SENDQ", "24576"))
+CARD_NOTSENT_LOWAT = int(os.environ.get("SLV_CARD_NOTSENT_LOWAT", "16384"))
 
 MIN_TOKEN_LEN = 16
 MAX_TOKEN_LEN = 47  # Firmware s_auth_token buffer holds up to 47 ASCII chars
@@ -143,8 +158,22 @@ def _enable_tcp_keepalive(sock: socket.socket, idle: int = 15, interval: int = 5
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, interval)
         if hasattr(socket, "TCP_KEEPCNT"):
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, count)
+        if hasattr(socket, "TCP_NOTSENT_LOWAT") and CARD_NOTSENT_LOWAT > 0:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NOTSENT_LOWAT, CARD_NOTSENT_LOWAT)
     except OSError:
         pass
+
+
+def get_tcp_sendq_bytes(sock: socket.socket | None) -> int:
+    """Return current unsent/unacked bytes in the Linux TCP Send-Q (TIOCOUTQ), or 0 if unavailable."""
+    if sock is None or fcntl is None or termios is None or not hasattr(termios, "TIOCOUTQ"):
+        return 0
+    try:
+        buf = array.array("i", [0])
+        fcntl.ioctl(sock.fileno(), termios.TIOCOUTQ, buf, True)
+        return max(0, int(buf[0]))
+    except OSError:
+        return 0
 
 
 @dataclass(frozen=True)
@@ -444,6 +473,8 @@ class CardRouterSession:
         self.cur_target: str = preferred
         self.target_online: bool = False
         self.closed = False
+        self.page_prio_until: float = 0.0
+        self.tts_shed_until: float = 0.0
 
     def _log(self, msg: str) -> None:
         print(f"[ROUTER][user={self.user.user_id}] {msg}", flush=True)
@@ -485,8 +516,37 @@ class CardRouterSession:
         self.be_r = None
         self.target_online = False
 
+    def _filter_backend_lines(self, lines: list[bytes], card_sendq: int, now: float) -> bytes:
+        """Forward all control/page/OTA lines immediately while shedding excess SLV:AC audio
+        when a page flip is in flight, TTS was just stopped, or card Send-Q exceeds cap."""
+        out: list[bytes] = []
+        est_q = card_sendq
+        for ln in lines:
+            if ln.startswith((b"SLV:P0:", b"SLV:PC:", b"SLV:PE:")):
+                # Keep audio yielded briefly after page lines so the page clears the pipe first
+                self.page_prio_until = max(self.page_prio_until, now + 0.35)
+                out.append(ln)
+                est_q += len(ln)
+                continue
+            if ln.startswith(b"SLV:A0"):
+                # Fresh TTS session started by backend after any prior stop
+                self.tts_shed_until = 0.0
+                out.append(ln)
+                est_q += len(ln)
+                continue
+            if ln.startswith(b"SLV:AC:"):
+                if now < self.tts_shed_until or now < self.page_prio_until:
+                    continue
+                if TTS_MAX_CARD_SENDQ > 0 and est_q > TTS_MAX_CARD_SENDQ:
+                    continue
+            out.append(ln)
+            est_q += len(ln)
+        return b"".join(out)
+
     async def _backend_to_card_loop(self, name: str, br: asyncio.StreamReader) -> None:
         was_cancelled = False
+        line_buf = bytearray()
+        card_sock = self.card_w.get_extra_info("socket")
         try:
             while not self.closed:
                 try:
@@ -499,8 +559,25 @@ class CardRouterSession:
                 if not data:
                     self._log(f"Backend {name} closed connection for {self.peer}")
                     break
-                self.card_w.write(data)
-                await self.card_w.drain()
+                line_buf.extend(data)
+                if b"\n" not in line_buf:
+                    if len(line_buf) > 8192:
+                        self.card_w.write(bytes(line_buf))
+                        line_buf.clear()
+                        await self.card_w.drain()
+                    continue
+                cut = line_buf.rfind(b"\n") + 1
+                complete = bytes(line_buf[:cut])
+                del line_buf[:cut]
+                lines = complete.splitlines(keepends=True)
+                payload = self._filter_backend_lines(
+                    lines,
+                    card_sendq=get_tcp_sendq_bytes(card_sock),
+                    now=time.monotonic(),
+                )
+                if payload:
+                    self.card_w.write(payload)
+                    await self.card_w.drain()
         except asyncio.CancelledError:
             was_cancelled = True
             raise
@@ -687,6 +764,14 @@ class CardRouterSession:
                         self._log(f"{self.peer} requested manual target switch")
                         await self.connect_backend(prefer_next=True)
                         continue
+
+                    if ptype == PKT_PAGE_REQ:
+                        # Immediately pause downstream SLV:AC audio on the VPS while the page request
+                        # travels to the PC and the page bitmap returns (eliminates VPS Send-Q lag).
+                        self.page_prio_until = max(self.page_prio_until, time.monotonic() + 1.2)
+                    elif ptype in (PKT_TTS_STOP, PKT_START):
+                        # Drop stale in-flight SLV:AC already queued inside the SSH tunnel
+                        self.tts_shed_until = max(self.tts_shed_until, time.monotonic() + 1.2)
 
                     if self.be_w is not None and self.target_online:
                         try:
