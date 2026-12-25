@@ -1303,7 +1303,7 @@ def main() -> int:
         signal.signal(signal.SIGTERM, stop_handler)
 
     print(
-        f"[HOST] Ready v6.5 ({sys.platform}, USB + Wi-Fi/VPS + 8kHz Remote TTS + Wireless OTA + Antigravity/Codex/Claude, "
+        f"[HOST] Ready v6.6 ({sys.platform}, USB + Wi-Fi/VPS + 8kHz Remote TTS + Wireless OTA + Antigravity/Codex/Claude, "
         f"TCP auth={'ON' if daemon.auth_token else 'OFF'}, "
         f"USB auth auto-sync={'ON' if daemon.sync_auth_usb else 'OFF'})!",
         flush=True,

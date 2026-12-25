@@ -56,7 +56,7 @@
 #define PKT_OTA_ACK          0x0C
 #define PKT_TARGET_NEXT      0x0D
 
-#define FW_VERSION_STR       "6.5"
+#define FW_VERSION_STR       "6.6"
 
 #define FLAG_AUTO_ENTER      0x01
 #define FLAG_REVIEW_MODE     0x02
@@ -202,6 +202,7 @@ static char s_host_ip_str[20] = {0};
 static char s_vps_host[64] = {0};
 static uint16_t s_vps_port = SLV_TCP_PORT;
 static char s_auth_token[48] = {0};
+static char s_user_name[20] = {0};
 
 // TTS u-law streaming ring buffer (also reused as 1.024s async PCM uplink ring while recording!)
 static uint8_t s_tts_ring[TTS_RING_SIZE];
@@ -262,6 +263,7 @@ static const uint16_t REPLY_PALETTE_565[4] = {
 static lv_obj_t *s_lbl_link;
 static lv_obj_t *s_lbl_page;
 static lv_obj_t *s_lbl_batt;
+static lv_obj_t *s_lbl_title;
 static lv_obj_t *s_voice_cont;
 static lv_obj_t *s_reply_cont;
 static lv_obj_t *s_setup_cont;
@@ -575,6 +577,14 @@ static void nvs_save_auth(const char *token) {
     nvs_close(h);
 }
 
+static void nvs_save_user_name(const char *name) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_str(h, "user_name", name);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
 static void nvs_load_all(void) {
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) return;
@@ -612,6 +622,9 @@ static void nvs_load_all(void) {
 
     size_t alen = sizeof(s_auth_token);
     if (nvs_get_str(h, "auth_token", s_auth_token, &alen) != ESP_OK) s_auth_token[0] = '\0';
+
+    size_t ulen = sizeof(s_user_name);
+    if (nvs_get_str(h, "user_name", s_user_name, &ulen) != ESP_OK) s_user_name[0] = '\0';
 
     nvs_close(h);
 }
@@ -852,8 +865,9 @@ static void send_net_info_usb(void) {
     const char *ssid = slot_ssid_name(s_wifi_cur_slot);
     const esp_partition_t *run = esp_ota_get_running_partition();
     const char *plbl = run ? run->label : "?";
-    int n = snprintf(info, sizeof(info), "ver=%s part=%s got_ip=%d ip=%s ssid=%.32s slot=%d tcp=%d vps=%d portal=%d disc=%u heap=%lu",
+    int n = snprintf(info, sizeof(info), "ver=%s user=%.16s part=%s got_ip=%d ip=%s ssid=%.32s slot=%d tcp=%d vps=%d portal=%d disc=%u heap=%lu",
                      FW_VERSION_STR,
+                     s_user_name[0] ? s_user_name : "-",
                      plbl,
                      s_wifi_got_ip ? 1 : 0,
                      s_wifi_ip_str[0] ? s_wifi_ip_str : "-",
@@ -940,6 +954,22 @@ static void handle_host_line(const char *line, bool from_usb) {
     else s_last_wifi_host_ms = t;
 
     if (strcmp(line, "SLV:PING") == 0) return;
+
+    // Multi-user account badge pushed by VPS Router (or USB): SLV:USER:<username>
+    if (strncmp(line, "SLV:USER:", 9) == 0) {
+        char cleaned[sizeof(s_user_name)] = {0};
+        size_t j = 0;
+        for (const char *p = line + 9; *p && j + 1 < sizeof(cleaned); p++) {
+            unsigned char c = (unsigned char)*p;
+            if (c >= 32 && c < 127) cleaned[j++] = (char)c;
+        }
+        cleaned[j] = '\0';
+        if (strcmp(s_user_name, cleaned) != 0) {
+            snprintf(s_user_name, sizeof(s_user_name), "%s", cleaned);
+            nvs_save_user_name(s_user_name);
+        }
+        return;
+    }
 
     // Multi-Computer VPS Router target notification: SLV:TGT:<NAME>:<ONLINE_COUNT>
     if (strncmp(line, "SLV:TGT:", 8) == 0) {
@@ -1980,11 +2010,11 @@ static void build_ui(void) {
     lv_obj_set_style_border_width(s_voice_cont, 0, 0);
     lv_obj_set_style_pad_all(s_voice_cont, 0, 0);
 
-    lv_obj_t *title = lv_label_create(s_voice_cont);
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_color(title, lv_color_hex(0x94A3B8), 0);
-    lv_label_set_text(title, "SPACELINK VOICE v" FW_VERSION_STR);
-    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
+    s_lbl_title = lv_label_create(s_voice_cont);
+    lv_obj_set_style_text_font(s_lbl_title, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(0x94A3B8), 0);
+    lv_label_set_text(s_lbl_title, "SPACELINK VOICE v" FW_VERSION_STR);
+    lv_obj_align(s_lbl_title, LV_ALIGN_TOP_MID, 0, 8);
 
     s_ring = lv_obj_create(s_voice_cont);
     lv_obj_set_size(s_ring, 86, 86);
@@ -2177,7 +2207,12 @@ static void refresh_ui(void) {
         lv_label_set_text(s_lbl_link, "AP SETUP");
         lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(0x38BDF8), 0);
     } else if (u_link) {
-        if (s_wifi_got_ip) {
+        if (s_user_name[0] != '\0') {
+            char lbuf[24];
+            snprintf(lbuf, sizeof(lbuf), "%.6s:USB", s_user_name);
+            lv_label_set_text(s_lbl_link, lbuf);
+            lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(s_wifi_got_ip ? 0x10B981 : 0x38BDF8), 0);
+        } else if (s_wifi_got_ip) {
             lv_label_set_text(s_lbl_link, "USB+WIFI");
             lv_obj_set_style_text_color(s_lbl_link, lv_color_hex(0x10B981), 0);
         } else {
@@ -2186,8 +2221,15 @@ static void refresh_ui(void) {
         }
     } else if (w_link) {
         if (s_via_vps) {
-            if (s_vps_target[0] != '\0' && strcmp(s_vps_target, "NONE") != 0) {
-                char lbuf[24];
+            char lbuf[28];
+            if (s_user_name[0] != '\0') {
+                if (s_vps_target[0] != '\0' && strcmp(s_vps_target, "NONE") != 0) {
+                    snprintf(lbuf, sizeof(lbuf), "%.8s:%.8s", s_user_name, s_vps_target);
+                } else {
+                    snprintf(lbuf, sizeof(lbuf), "%.12s", s_user_name);
+                }
+                lv_label_set_text(s_lbl_link, lbuf);
+            } else if (s_vps_target[0] != '\0' && strcmp(s_vps_target, "NONE") != 0) {
                 snprintf(lbuf, sizeof(lbuf), "VPS:%.8s", s_vps_target);
                 lv_label_set_text(s_lbl_link, lbuf);
             } else {
@@ -2271,6 +2313,16 @@ static void refresh_ui(void) {
         lv_obj_set_hidden(s_setup_cont, true);
         lv_obj_set_hidden(s_reply_cont, true);
         lv_obj_set_hidden(s_voice_cont, false);
+
+        if (s_user_name[0] != '\0') {
+            char tbuf[40];
+            snprintf(tbuf, sizeof(tbuf), "SPACELINK v%s @%.12s", FW_VERSION_STR, s_user_name);
+            lv_label_set_text(s_lbl_title, tbuf);
+            lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(0xE2E8F0), 0);
+        } else {
+            lv_label_set_text(s_lbl_title, "SPACELINK VOICE v" FW_VERSION_STR);
+            lv_obj_set_style_text_color(s_lbl_title, lv_color_hex(0x94A3B8), 0);
+        }
 
         ui_state_t st = s_ota_active ? UI_STATE_OTA : s_ui_state;
         uint32_t accent = 0x38BDF8;
