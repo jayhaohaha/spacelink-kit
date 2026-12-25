@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import sys
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
+
+# Stub optional runtime-only dependencies when running in minimal CI environments
+for _mod_name in ("edge_tts", "miniaudio", "serial"):
+    if _mod_name not in sys.modules and importlib.util.find_spec(_mod_name) is None:
+        sys.modules[_mod_name] = types.ModuleType(_mod_name)
+if "PIL" not in sys.modules and importlib.util.find_spec("PIL") is None:
+    _pil = types.ModuleType("PIL")
+    for _sub in ("Image", "ImageDraw", "ImageFont"):
+        _sm = types.ModuleType(f"PIL.{_sub}")
+        _sm.Image = object  # type: ignore[attr-defined]
+        _sm.FreeTypeFont = object  # type: ignore[attr-defined]
+        _sm.ImageFont = object  # type: ignore[attr-defined]
+        setattr(_pil, _sub, _sm)
+        sys.modules[f"PIL.{_sub}"] = _sm
+    sys.modules["PIL"] = _pil
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "host"))
